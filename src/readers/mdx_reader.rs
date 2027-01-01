@@ -319,6 +319,44 @@ impl MdxReader {
         self.content_db.get_similar_indexes(key_index, start_with, max_count)
     }
 
+    /// Leniently decode HTML entities in compact stylesheet strings.
+    /// Valid HTML entities are decoded, while unknown entities or bare '&' characters
+    /// are preserved verbatim so dictionaries with non-standard markup still open.
+    fn decode_html_entities_lenient(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'&' {
+                let search_end = (i + 32).min(bytes.len());
+                let mut found_semi = None;
+                for (offset, &b) in bytes[i + 1..search_end].iter().enumerate() {
+                    if b == b';' {
+                        found_semi = Some(i + 1 + offset);
+                        break;
+                    }
+                    if b == b'&' || b.is_ascii_whitespace() {
+                        break;
+                    }
+                }
+                if let Some(semi) = found_semi {
+                    if let Ok(decoded) = htmlescape::decode_html(&input[i..=semi]) {
+                        out.push_str(&decoded);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+                out.push('&');
+                i += 1;
+            } else {
+                let ch = input[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
     // Load compact stylesheet triples: token, prefix, suffix (newline-separated)
     pub fn load_compact_stylesheet(style_sheet: &str) -> Result<Vec<(String, String)>> {
         let mut compact_stylesheet = vec![(String::new(), String::new()); 256];
@@ -351,8 +389,8 @@ impl MdxReader {
                 .next()
                 .ok_or(ZdbError::invalid_data_format("Unexpected end of compact stylesheet (missing suffix)"))?
                 .to_string();
-            let prefix =htmlescape::decode_html(&prefix).map_err(|e| ZdbError::invalid_data_format(format!("Invalid HTML entity in compact stylesheet: {:?}", e)))?;
-            let suffix =htmlescape::decode_html(&suffix).map_err(|e| ZdbError::invalid_data_format(format!("Invalid HTML entity in compact stylesheet: {:?}", e)))?;
+            let prefix = Self::decode_html_entities_lenient(&prefix);
+            let suffix = Self::decode_html_entities_lenient(&suffix);
             compact_stylesheet[token as usize] = ( prefix, suffix);
             has_stylesheet = true;
         }
@@ -456,4 +494,25 @@ impl MdxReader {
         self.data_db.is_some()
     }
 
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_compact_stylesheet_decodes_standard_entities() {
+        let style = "1\n&lt;span class=&quot;hw&quot;&gt;\n&lt;/span&gt;\n";
+        let sheet = MdxReader::load_compact_stylesheet(style).expect("should parse standard entities");
+        assert_eq!(sheet[1].0, "<span class=\"hw\">");
+        assert_eq!(sheet[1].1, "</span>");
+    }
+
+    #[test]
+    fn test_load_compact_stylesheet_tolerates_unknown_and_bare_entities() {
+        let style = "1\n&lt;a href=&quot;entry://word?a=1&b=2&quot;&gt;&unknown_entity;\n&lt;/a&gt;&foo;\n";
+        let sheet = MdxReader::load_compact_stylesheet(style)
+            .expect("unknown HTML entities and bare ampersands should not fail compact stylesheet parsing");
+        assert_eq!(sheet[1].0, "<a href=\"entry://word?a=1&b=2\">&unknown_entity;");
+        assert_eq!(sheet[1].1, "</a>&foo;");
+    }
 }
